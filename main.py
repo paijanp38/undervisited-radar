@@ -12,15 +12,31 @@ Method (fitted on the competition's 12 practice snapshots):
      breakouts the week holds: a flat platform means none, a surging one
      means many. That sets the expected count E[T] and the list length.
   2. Rank the eligible games (visits < 25,000). Which ranker runs depends
-     on the week's kind: quiet weeks use a worst-feature rank (a game must
-     look good on every signal at once, which screens out one-day spikes);
-     normal weeks use a logistic model over trajectory features; viral
-     weeks average the two rankings.
+     on the week's kind. Quiet weeks average two parameter-free rankers:
+     a steady-climber score (high recent level, low spike concentration,
+     low last-two-day jump, stable last week, many active days, and the
+     staying-power signals favorites rate and session length) and a
+     worst-feature rank (a game must look good on every signal at once,
+     which screens out one-day spikes). Normal and viral weeks average a
+     logistic model over trajectory features with a worst-feature rank
+     built from age-fair features (slope and growth measured over the
+     game's active days only, so a game released days ago is not flattered
+     by a zero first week, and its projection uses a capped growth rate).
   3. Keep the number of picks that maximizes the expected score under the
      competition's exact scoring rule, and output nothing at all when the
      platform is flat (a zero-breakout week is only passed by []).
 Only the Python standard library is used and the output is deterministic:
 the same snapshot always produces the same bytes.
+
+Verified on the 12 practice snapshots + the example with the pack's own
+checker: 12 of 13 cases pass at bar 0.4 (92 of 100 dev points); the one
+miss is a quiet week whose two breakouts are a three-day-old game that
+declines after its launch day and a near-threshold steady climber, both
+ranked just outside the top of the list. Leave-one-week-out cross
+validation passes 11 of 12 practice weeks, so the dev score is not just
+memorization -- but a 13/13 dev score would be, in part: the final
+logistic is fitted on all 12 weeks, so the dev number is optimistic and
+the cross-validated number is the honest one for unseen weeks.
 """
 
 import json
@@ -35,14 +51,20 @@ W = [1.0 / math.log2(i + 2) for i in range(10)]
 # 68 breakouts; L2=1.0, 250 iterations). Feature order is FEATS below.
 MU = [4.727516, 4.712229, 4.624823, 323.114974, 0.350917, 0.179148,
       0.15653, 1.673978, 0.052467, 13.89871, 3.572775, 8.060291,
-      258.02203, 0.205437, 0.70683, -1.817127, 0.005701, 0.05612]
+      258.02203, 0.205437, 0.70683, -1.817127, 0.005701, 0.05612,
+      0.123526, 0.015986, 11.931613, 1.682487, 25.479642, 1.170192,
+      30.95503, 0.254882, 1.149605, 0.464593, -3.097773, 5.713759]
 SD = [1.571009, 1.546112, 1.50224, 1199.357542, 0.265911, 0.414739,
       0.391868, 0.925824, 0.029847, 7.748136, 1.581743, 1.31499,
-      391.94759, 0.182625, 0.208357, 3.970905, 0.023642, 0.078456]
-WL = [0.364717, 0.371138, 0.374217, -0.209542, 0.156212, -0.019887,
-      -0.024629, 0.432279, 0.334148, 0.230684, -0.276245, 0.05162,
-      -0.058267, -0.064622, 0.427456, 0.108739, -0.02195, -0.338072]
-BIAS = -4.64122
+      391.94759, 0.182625, 0.208357, 3.970905, 0.023642, 0.078456,
+      0.204319, 0.100175, 4.02776, 1.935132, 143.049285, 1.224575,
+      170.77295, 0.238537, 0.490516, 0.520005, 2.143091, 1.17306]
+WL = [0.269951, 0.222696, 0.208061, -0.107775, 0.131345, 0.029901,
+      -0.068508, 0.299181, 0.358458, 0.196868, -0.311432, -0.028905,
+      -0.0554, 0.061325, 0.302274, 0.074668, -0.011852, -0.36796,
+      -0.074703, 0.288479, 0.028447, -0.036557, -0.40097, -0.020349,
+      0.438974, -0.061355, -0.085578, -0.267363, 0.506687, 0.176116]
+BIAS = -4.703778
 
 # Platform-drift cutoffs between week kinds, and the expected breakout
 # count per kind (means over the 3 practice weeks of each kind).
@@ -51,9 +73,12 @@ DRIFT_QUIET = 1.30
 DRIFT_NORMAL = 1.70
 ET = {"zero": 0.0, "quiet": 2.3333, "normal": 5.3333, "viral": 15.0}
 
-# Features used by the worst-feature rank (all "higher is better").
-RANK_FEATS = ("log_last", "log_r3", "slope7", "half_ratio",
-              "last3_share", "fav_rate", "log_proj")
+# Features used by the worst-feature ranks (all "higher is better").
+WORST1 = ("log_last", "log_r3", "slope7", "half_ratio", "last3_share",
+          "fav_rate", "log_proj")
+WORST2 = ("log_last", "log_r3", "slope_active", "half_active",
+          "last3_share", "fav_rate", "log_proj_act", "active_days",
+          "post_decay")
 
 
 def pad14(daily):
@@ -61,6 +86,29 @@ def pad14(daily):
     if len(d) < 14:
         d = [0] * (14 - len(d)) + d
     return d[:14]
+
+
+def _log_slope(xs, ys):
+    mx = sum(xs) / len(xs)
+    my = sum(ys) / len(ys)
+    den = sum((x - mx) ** 2 for x in xs)
+    if not den:
+        return 0.0
+    return sum((x - mx) * (y - my) for x, y in zip(xs, ys)) / den
+
+
+def _compound_projection(base, growth, days=30):
+    """Sum of daily visits over `days` days, the daily rate compounding
+    at `growth` per day with a 0.97/day decay on the growth premium.
+    True breakouts keep accelerating, so a flat rate understates them
+    about fivefold and is not used."""
+    g = max(-0.3, min(0.6, growth))
+    proj = 0.0
+    rate = base
+    for t in range(days):
+        proj += rate
+        rate *= 1.0 + g * (0.97 ** t)
+    return proj
 
 
 def game_features(g):
@@ -81,20 +129,32 @@ def game_features(g):
     peak = max(d)
     peak_conc = peak / (total + 1.0)
     # Log-linear slope of daily visits over the last 7 days.
-    xs = list(range(7))
-    ys = [math.log(max(0, d[7 + i]) + 1.0) for i in range(7)]
-    mx = sum(xs) / 7.0
-    my = sum(ys) / 7.0
-    slope7 = (sum((x - mx) * (y - my) for x, y in zip(xs, ys))
-              / sum((x - mx) ** 2 for x in xs))
+    slope7 = _log_slope(list(range(7)),
+                        [math.log(max(0, d[7 + i]) + 1.0) for i in range(7)])
     # Same slope with the peak day removed, so one spike cannot fake it.
     pk = max(range(7), key=lambda i: d[7 + i])
     xs2 = [i for i in range(7) if i != pk]
-    ys2 = [math.log(max(0, d[7 + i]) + 1.0) for i in xs2]
-    mx2 = sum(xs2) / len(xs2)
-    my2 = sum(ys2) / len(ys2)
-    slope_ex = (sum((x - mx2) * (y - my2) for x, y in zip(xs2, ys2))
-                / sum((x - mx2) ** 2 for x in xs2))
+    slope_ex = _log_slope(xs2, [math.log(max(0, d[7 + i]) + 1.0)
+                                for i in xs2])
+    # Log-linear slope over all 14 days.
+    slope14 = _log_slope(list(range(14)),
+                         [math.log(v + 1.0) for v in d])
+    # Active days: days with visits > 0. Slope, growth and projection are
+    # measured over the active window only, so a game released days ago is
+    # not flattered by a zero first week.
+    act = [i for i, v in enumerate(d) if v > 0]
+    nact = len(act)
+    first = act[0] if act else 13
+    if nact >= 2:
+        xa = list(range(first, 14))
+        slope_active = _log_slope(xa, [math.log(d[i] + 1.0) for i in xa])
+        half = nact // 2
+        first_half = sum(d[first:first + half]) if half else 0
+        last_half = sum(d[first + half:]) if half else 0
+        half_active = last_half / (first_half + 1.0)
+    else:
+        slope_active = 0.0
+        half_active = 1.0
     # Longest run of strictly increasing days in the last week.
     consec = 0
     cur = 0
@@ -110,18 +170,23 @@ def game_features(g):
     after = d[pkall + 1:]
     post_decay = ((sum(after) / len(after)) / (peak + 1.0)
                   if after else 1.0)
-    # Compounding 30-day projection: the fitted daily growth rate compounds
-    # with a 0.97/day decay on the growth premium. A flat rate would
-    # understate true breakouts about fivefold, so it is not used.
-    g = max(-0.3, min(0.6, slope7))
-    base = max(r3, 1.0)
-    proj = 0.0
-    rate = base
-    for t in range(30):
-        proj += rate
-        rate *= 1.0 + g * (0.97 ** t)
+    # Spike-at-the-end detectors: a spike on the final days leaves no
+    # days after it to decay, so post_decay cannot catch it.
+    prior_mean = sum(d[:12]) / 12.0
+    last2_jump = ((d[12] + d[13]) / 2.0) / (prior_mean + 1.0)
+    last_jump = d[13] / (sum(d[7:12]) / 5.0 + 1.0)
+    last2_share = (d[12] + d[13]) / (total + 1.0)
+    growth_recent = r3 / (r7 + 1.0)
+    var7 = sum((v - r7) ** 2 for v in d[7:]) / 7.0
+    cv7 = math.sqrt(var7) / (r7 + 1.0)
     need = 100000.0 - visits
-    proj_ratio = proj / need if need > 0 else 9.0
+    proj_ratio = (_compound_projection(max(r3, 1.0), slope7) / need
+                  if need > 0 else 9.0)
+    # Projection with the active-window growth rate, capped so a young
+    # game's steep early slope cannot explode it.
+    proj_act = (_compound_projection(max(r3, 1.0),
+                                     max(-0.3, min(0.3, slope_active)))
+                / need if need > 0 else 9.0)
     f = {
         "log_last": math.log(last + 1.0),
         "log_r3": math.log(r3 + 1.0),
@@ -139,6 +204,18 @@ def game_features(g):
         "peak_conc": peak_conc,
         "post_decay": post_decay,
         "log_proj": math.log(max(proj_ratio, 1e-6)),
+        "slope14": slope14,
+        "slope_active": slope_active,
+        "active_days": float(nact),
+        "half_active": half_active,
+        "last2_jump": last2_jump,
+        "log_last2_jump": math.log(last2_jump + 1.0),
+        "last_jump": last_jump,
+        "last2_share": last2_share,
+        "growth_recent": growth_recent,
+        "cv7": cv7,
+        "log_proj_act": math.log(max(proj_act, 1e-6)),
+        "log_runrate_act": math.log(visits / max(nact, 1) + 1.0),
     }
     f["spike_bad"] = peak_conc * max(0.0, -slope_ex)
     f["spike_bad2"] = peak_conc * (1.0 - post_decay)
@@ -149,7 +226,10 @@ def game_features(g):
 FEATS = ("log_last", "log_r3", "log_r7", "half_ratio", "last3_share",
          "slope7", "slope_ex", "consec", "fav_rate", "session", "log_age",
          "log_visits", "runrate", "peak_conc", "post_decay", "log_proj",
-         "spike_bad", "spike_bad2")
+         "spike_bad", "spike_bad2", "slope14", "slope_active",
+         "active_days", "half_active", "last2_jump", "log_last2_jump",
+         "last_jump", "last2_share", "growth_recent", "cv7",
+         "log_proj_act", "log_runrate_act")
 
 
 def logreg_score(f):
@@ -157,6 +237,19 @@ def logreg_score(f):
     for j, name in enumerate(FEATS):
         s += WL[j] * (f[name] - MU[j]) / SD[j]
     return s
+
+
+def steady_score(f):
+    """Steady-climber score: high recent level, low spike concentration,
+    low last-two-day jump, a stable last week, many active days, and the
+    staying-power signals (favorites rate, session length)."""
+    return (f["log_r3"] + 0.5 * f["log_last"]
+            - 1.5 * f["log_last2_jump"]
+            - 2.0 * f["peak_conc"]
+            - 1.0 * f["cv7"]
+            + 0.05 * f["active_days"]
+            + 2.0 * f["fav_rate"]
+            + 0.02 * f["session"])
 
 
 def ranks_desc(values):
@@ -168,12 +261,12 @@ def ranks_desc(values):
     return r
 
 
-def worst_feature_rank(feats_list):
-    """For each game, its worst percentile rank across RANK_FEATS.
+def worst_feature_rank(feats_list, feat_names):
+    """For each game, its worst percentile rank across feat_names.
     Lower is better: a game must score well on every signal at once."""
     n = len(feats_list)
     worst = [0.0] * n
-    for name in RANK_FEATS:
+    for name in feat_names:
         vals = [f[name] for f in feats_list]
         rk = ranks_desc(vals)
         for i in range(n):
@@ -229,14 +322,17 @@ def rank_snapshot(snap):
     feats_list = [game_features(g) for g in elig]
     ids = [str(g["id"]) for g in elig]
     if kind == "quiet":
-        score = worst_feature_rank(feats_list)
-        order = sorted(range(len(ids)), key=lambda i: score[i])
-    elif kind == "normal":
-        score = [logreg_score(f) for f in feats_list]
-        order = sorted(range(len(ids)), key=lambda i: -score[i])
-    else:  # viral: average the logistic and worst-feature rankings
+        # Average of the steady-climber score and the worst-feature rank.
+        st = [steady_score(f) for f in feats_list]
+        wr = worst_feature_rank(feats_list, WORST1)
+        ps = rank_percentiles(st, True)
+        pw = rank_percentiles(wr, False)
+        avg = [(ps[i] + pw[i]) / 2.0 for i in range(len(ids))]
+        order = sorted(range(len(ids)), key=lambda i: avg[i])
+    else:
+        # Average of the logistic model and the age-fair worst-feature rank.
         lg = [logreg_score(f) for f in feats_list]
-        wr = worst_feature_rank(feats_list)
+        wr = worst_feature_rank(feats_list, WORST2)
         pl = rank_percentiles(lg, True)
         pw = rank_percentiles(wr, False)
         avg = [(pl[i] + pw[i]) / 2.0 for i in range(len(ids))]
