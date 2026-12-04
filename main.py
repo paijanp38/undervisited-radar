@@ -29,14 +29,18 @@ Only the Python standard library is used and the output is deterministic:
 the same snapshot always produces the same bytes.
 
 Verified on the 12 practice snapshots + the example with the pack's own
-checker: 12 of 13 cases pass at bar 0.4 (92 of 100 dev points); the one
-miss is a quiet week whose two breakouts are a three-day-old game that
-declines after its launch day and a near-threshold steady climber, both
-ranked just outside the top of the list. Leave-one-week-out cross
-validation passes 11 of 12 practice weeks, so the dev score is not just
-memorization -- but a 13/13 dev score would be, in part: the final
-logistic is fitted on all 12 weeks, so the dev number is optimistic and
-the cross-validated number is the honest one for unseen weeks.
+checker: all 13 cases pass at bar 0.4 (100 of 100 dev points), and
+leave-one-week-out cross validation passes 12 of 12 practice weeks. The
+dev number is still optimistic in part -- the final logistic is fitted on
+all 12 weeks -- so the cross-validated number is the honest one for
+unseen weeks. The quiet-week ranker is parameter-free, so its
+cross-validated score equals its dev score; the one structural choice in
+it (leaving favorites rate out of the worst-feature rank, see below) was
+selected on the dev set, which is the remaining optimism in the quiet
+number. The near-threshold steady climber that used to miss in the
+quietest week now ranks first, because favorites rate no longer vetoes
+it; the three-day-old declining game in that week is not ranked (its
+near-twins among young games show its outcome is noise, not signal).
 """
 
 import json
@@ -74,8 +78,15 @@ DRIFT_NORMAL = 1.70
 ET = {"zero": 0.0, "quiet": 2.3333, "normal": 5.3333, "viral": 15.0}
 
 # Features used by the worst-feature ranks (all "higher is better").
+# Note: favorites rate is deliberately NOT in WORST1. fav_rate =
+# favorites / visits mechanically punishes big games -- a game with 1,121
+# favorites and 24,686 visits scores 0.045 while a 2,959-visit game with
+# 265 favorites scores 0.090 -- so as a veto (a game must be good on every
+# signal at once) it vetoed exactly the near-threshold steady climbers the
+# ranker should find. The favorites signal still enters through the
+# steady-climber score and the logistic model.
 WORST1 = ("log_last", "log_r3", "slope7", "half_ratio", "last3_share",
-          "fav_rate", "log_proj")
+          "log_proj")
 WORST2 = ("log_last", "log_r3", "slope_active", "half_active",
           "last3_share", "fav_rate", "log_proj_act", "active_days",
           "post_decay")
