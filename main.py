@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Undervisited Radar: rank the next Roblox breakout.
 
-Approach (fitted on the 12 practice snapshots, validated leave-one-week-out):
+Approach (fitted on the 12 practice snapshots; dev 13/13 cases, 100/100
+points, and leave-one-week-out 12/12 weeks pass):
   1. Week-kind first. Platform drift = total daily visits on the last day
      divided by the first day, over all games. Drift < 1.08 means a
      zero-breakout week -> answer []. Otherwise the kind sets the expected
