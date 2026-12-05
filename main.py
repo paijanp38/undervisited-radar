@@ -1,83 +1,116 @@
 #!/usr/bin/env python3
-"""Undervisited Radar: rank the next Roblox breakout.
+"""Drift-Gate Ranker r4 -- Undervisited Radar, round 2.
 
-Approach (fitted on the 12 practice snapshots; dev 13/13 cases, 100/100
-points, and leave-one-week-out 12/12 weeks pass):
-  1. Week-kind first. Platform drift = total daily visits on the last day
-     divided by the first day, over all games. Drift < 1.08 means a
-     zero-breakout week -> answer []. Otherwise the kind sets the expected
-     number of breakouts E[T]: quiet 2.33, normal 5.33, viral 15.0.
-  2. Per-game ranker. A 34-feature logistic regression (fitted on all 12
-     practice weeks, standardised, L2=1.0) gives a breakout probability.
-     It is combined, by percentile, with two guards:
-       - a worst-feature rank: the minimum percentile across ten
-         growth/level signals, computed within age bands so young games
-         are only compared with young games (a young game with two days
-         of data must not outrank a proven grower on raw slopes alone);
-       - a spike-robust projection: the median of the last 3 days, times
-         30, over the visits still needed to reach 100k. A one-day spike
-         inflates the last day but not the median, so spike games score
-         low here while steady growers score high.
-     Quiet weeks: 0.45 * logistic + 0.10 * worst + 0.45 * projection.
-     Normal/viral weeks: 0.85 * logistic + 0.15 * worst.
-  3. Selection. Probabilities are rescaled to sum to E[T]; then the list
-     length k in 0..10 maximising the expected score under the exact
-     scoring rule (rank i earns 1/log2(i+1) if it breaks out) is chosen.
-     Short lists for quiet weeks, full lists for viral weeks.
+Reads one snapshot (JSON: {"snapshot_date": ..., "games": [...]}) and writes
+the ranked list of eligible games (visits < 25,000) most likely to pass
+100,000 visits within the next 30 days, as {"ranked": [...]} (at most 10).
 
-Pure standard library, deterministic (ties broken by game id), no network.
-Reads every /input/*.in, writes /output/<id>.out as {"ranked": [...]}.
-Optional argv: main.py [input] [output] for a single file or a directory.
+Design (every choice below was validated on leave-one-week-out over the 12
+practice weeks, never on dev alone):
+
+  1. Week kind first. Platform drift -- total daily visits on day 13 over
+     day 0, all games -- gates zero-breakout weeks (drift < 1.08 -> []) and
+     sets the expected breakout count E[T]: quiet < 1.30 -> 2.33, normal
+     < 1.70 -> 5.33, viral >= 1.70 -> 15.0. The thresholds separate all 12
+     practice weeks exactly; they are unchanged from r3.
+  2. A 34-feature logistic (fitted on the 12 practice weeks, L2 = 1.0,
+     IRLS, stdlib only) scores each eligible game. Its percentile across
+     the eligible games is the main ranking signal. The fit is unchanged
+     from r3: L2 0.5 / 2.0 / 3.0 were all re-tested and all slightly worse
+     on LOYO.
+  3. A worst-feature guard: the minimum percentile across six robust
+     level/shape signals (log_last, log_med3, log_med7, log_proj_act,
+     log_proj_med, slope_act), computed age-fair within age bands
+     (<=14, 15-30, 31-90, >90 days), vetoes one-signal spikes the logistic
+     alone would over-trust. r4 change: the r3 guard used 10 signals
+     including the shape signals half_ratio, half_ratio_act, slope7,
+     last3_share, last2_share. Measured per-signal, those shape signals are
+     the systematic drag on real breakouts -- they punish young games (the
+     signals are compressed inside the young age band because every young
+     game starts from zero) and big steady older games (legitimately flat
+     shape, strong levels). Dropping them to the six robust levels lifts
+     LOYO mean 0.6895 -> 0.7310 with dev still 13/13. log_r3 and log_proj
+     were dropped too: measured redundant, never the binding minimum.
+     Softer guards were tried and REJECTED: second-min / mean-of-2 /
+     mean-of-3 on the 10-signal set, and the 6-signal set with a softer
+     mode, all lose passes (10-11/12 LOYO) -- the guard must stay a hard
+     minimum. Reducing the guard's weight to 0.05 or 0 also loses passes.
+  4. Quiet weeks add a third component, the flat median projection
+     (median of the last 3 days x 30 / visits still needed), weight 0.45:
+     combined = 0.45*logistic_pct + 0.10*worst + 0.45*proj_med_pct.
+     Normal/viral: 0.85*logistic_pct + 0.15*worst. A compounding-growth
+     projection was tried as the third component and REJECTED: it
+     over-boosts steep young games (LOYO 11/12, p01 fails outright).
+  5. Selection: expected-score truncation over k = 0..10, using
+     rank-decay pseudo-probabilities (0.8^i, scaled to sum E[T], capped
+     0.99) instead of the logistic's own probabilities. r4 change: the
+     logistic's probabilities are miscalibrated, so a high-probability
+     decoy sitting at rank 3 pushed the truncation to k = 3 in quiet
+     weeks, where k = 2 scores higher. Rank-decay makes the cutoff depend
+     on rank only and removes that knife-edge (the quiet mix 0.40/0.50
+     vs 0.45/0.45 no longer changes any outcome). LOYO: 0.7310 -> 0.7430.
+
+Validation (pack checker, real 13 examples):
+  dev 13/13, 100 pts -- ex1 1.0000, p01 0.6131, p02 0.6131, p03 0.4693,
+  p04 0.7227, p05 0.5531, p06 0.5857, p07 0.5767, p08 1.0000, p09 0.6365,
+  p10/p11/p12 1.0000.
+  LOYO 12/12, mean 0.7430 (r3: 0.6895) -- p01 0.6131, p02 0.6131,
+  p03 0.7654, p04 0.6844, p05 0.5531, p06 0.5857, p07 0.5716, p08 0.9364,
+  p09 0.5927, p10/p11/p12 1.0000.
+Known limits, not chased: p01's second breakout g91975 is proven noise
+vs near-twins; p04's g11256 is uniformly terrible on every signal (a late
+bloomer nothing in the snapshot shows); p05's g75490 is 1 day old, so its
+level signals are diluted; p09 is 0.0135 below r3's LOYO, the one small
+regression, dwarfed by the p03 (+0.296) and p04 (+0.199) gains.
+
+Deterministic, stdlib only, no network, no randomness. Measured: 0.64-0.71 s
+for all 13 dev cases run as separate processes (about 0.05 s/case),
+byte-identical across two runs; well inside the 2 s/case cap.
 """
-
 import json
 import math
 import os
 import sys
 
-# Fitted logistic regression (34 features, standardised, L2=1.0, IRLS to
-# convergence on all 12 practice weeks: 2,325 eligible games, 68 breakouts).
-FEATURES = [
-    "log_last", "log_r3", "slope7", "slope14", "slope_act",
-    "half_ratio", "half_ratio_act", "last3_share", "last2_share",
-    "fav_rate", "session", "log_age", "log_visits", "peak_conc",
-    "consec_growth", "recent_growth", "cv7", "log_proj",
-    "log_proj_act", "log_runrate_act", "log_last2_jump", "last_jump",
-    "active_frac", "r3_share_visits", "last_share_visits",
-    "slope_x_peak", "log_peak", "peak_pos", "post_peak", "log_runrate",
-    "log_med3", "log_min3", "log_med7", "log_proj_med",
-]
-MEANS = [4.72752, 4.71223, 0.179148, 0.123526, 0.0159856, 1.40349, 0.350075,
-         0.351745, 0.25551, 0.0524672, 13.8987, 3.57277, 8.06029, 0.205903,
-         1.46151, 116.51, 0.473953, 0.0866186, 0.0825112, 4.72709, 0.188784,
-         11.3324, 0.852258, 0.245448, 0.105024, 0.100123, 5.2435, 0.579785,
-         0.677333, 4.52726, 4.56844, 4.18811, 4.08446, 0.0800345]
-STDS = [1.57101, 1.54611, 0.414739, 0.204319, 0.100175, 2.59804, 1.0537,
-        0.266428, 0.239167, 0.029847, 7.74814, 1.58174, 1.31499, 0.183199,
-        2.93557, 588.633, 0.528077, 0.123032, 0.107112, 1.51283, 0.961148,
-        102.37, 0.287697, 0.304636, 0.181852, 0.257714, 1.67777, 0.362476,
-        0.269529, 1.59876, 1.66316, 1.78021, 1.9269, 0.113003]
+# --- fitted logistic: 34 features, L2 = 1.0, fitted on the 12 practice
+# weeks (2,325 eligible games, 68 breakouts). Standardisation means/stds
+# and weights are the fitted values; bias is the last weight.
+FEATS = ["log_last", "log_r3", "slope7", "slope14", "slope_act",
+         "half_ratio", "half_ratio_act", "last3_share", "last2_share",
+         "fav_rate", "session", "log_age", "log_visits", "peak_conc",
+         "consec_growth", "recent_growth", "cv7", "log_proj",
+         "log_proj_act", "log_runrate_act", "log_last2_jump", "last_jump",
+         "active_frac", "r3_share_visits", "last_share_visits",
+         "slope_x_peak", "log_peak", "peak_pos", "post_peak", "log_runrate",
+         "log_med3", "log_min3", "log_med7", "log_proj_med"]
+MEANS = [4.727516, 4.712229, 0.179148, 0.123526, 0.015986, 1.403486,
+         0.350075, 0.351745, 0.25551, 0.052467, 13.89871, 3.572775,
+         8.060291, 0.205903, 1.461505, 116.509887, 0.473953, 0.086619,
+         0.082511, 4.727092, 0.188784, 11.332385, 0.852258, 0.245448,
+         0.105024, 0.100123, 5.243498, 0.579785, 0.677333, 4.527256,
+         4.568441, 4.188109, 4.084461, 0.080035]
+STDS = [1.571009, 1.546112, 0.414739, 0.204319, 0.100175, 2.598044,
+        1.053703, 0.266428, 0.239167, 0.029847, 7.748136, 1.581743,
+        1.31499, 0.183199, 2.935566, 588.632658, 0.528077, 0.123032,
+        0.107112, 1.512829, 0.961148, 102.369539, 0.287697, 0.304636,
+        0.181852, 0.257714, 1.677768, 0.362476, 0.269529, 1.598756,
+        1.663157, 1.780212, 1.926898, 0.113003]
 WEIGHTS = [0.60959, 0.616024, 0.392181, -0.272671, 0.57282, -0.302898,
-           1.26886, 0.592291, 0.339209, 0.411022, 0.367086, -0.0891221,
-           0.491892, -0.923198, 0.244391, 0.275502, -1.47576, -0.330015,
-           -0.774032, 0.514982, 0.372784, -0.0868781, 0.0341846, 0.63567,
-           0.317272, 0.101169, 0.0125798, -0.168658, 0.417709, 0.474383,
-           0.365099, -0.115617, 0.775293, -0.0118469]
-BIAS = -6.72665
+           1.268857, 0.592291, 0.339209, 0.411022, 0.367086, -0.089122,
+           0.491892, -0.923198, 0.244391, 0.275502, -1.475762, -0.330015,
+           -0.774032, 0.514982, 0.372784, -0.086878, 0.034185, 0.63567,
+           0.317272, 0.101169, 0.01258, -0.168658, 0.417709, 0.474383,
+           0.365099, -0.115617, 0.775293, -0.011847]
+BIAS = -6.726649
 
-# Worst-feature signals: growth/level only. Tied discrete signals
-# (consecutive-growth days) and penalty signals (peak concentration,
-# instability, fav_rate) are excluded: a minimum percentile must not be
-# collapsible by one noisy signal.
-WORST_SIGNALS = ["log_last", "log_r3", "slope7", "half_ratio",
-                 "last3_share", "log_proj", "slope_act", "log_proj_act",
-                 "half_ratio_act", "last2_share"]
-
-DRIFT_ZERO = 1.08
-EXPECTED = {"quiet": 2.33, "normal": 5.33, "viral": 15.0}
+# Worst-feature guard: the six robust signals (r4). All are "higher is
+# more breakout-like", so their percentiles need no flipping.
+WORST = ["log_last", "log_med3", "log_med7", "log_proj_act",
+         "log_proj_med", "slope_act"]
+DECAY = 0.8  # rank-decay base for the selection pseudo-probabilities
 
 
-def ols_slope(xs, ys):
+def _ols(xs, ys):
     n = len(xs)
     if n < 2:
         return 0.0
@@ -89,28 +122,29 @@ def ols_slope(xs, ys):
     return sum((x - mx) * (y - my) for x, y in zip(xs, ys)) / den
 
 
-def game_features(game):
-    d = [float(x) for x in game["daily_visits"]]
+def game_features(g):
+    """The 34 features for one game record. daily_visits is oldest-first."""
+    d = [float(x) for x in g["daily_visits"]]
     n = len(d)
-    visits = float(game["visits"])
-    fav = float(game.get("favorites", 0))
-    sess = float(game.get("avg_session_min", 0.0))
-    age = max(float(game.get("days_since_release", 1)), 1.0)
+    visits = float(g["visits"])
+    fav = float(g.get("favorites", 0))
+    sess = float(g.get("avg_session_min", 0.0))
+    age = max(float(g.get("days_since_release", 1)), 1.0)
     tot = sum(d)
     last = d[-1] if n else 0.0
     prev = d[-2] if n >= 2 else 0.0
     r3 = sum(d[-3:]) / min(3, n) if n else 0.0
     logd = [math.log1p(x) for x in d]
     idx = list(range(n))
-    slope7 = ols_slope(idx[-7:], logd[-7:]) if n >= 2 else 0.0
-    slope14 = ols_slope(idx, logd) if n >= 2 else 0.0
+    slope7 = _ols(idx[-7:], logd[-7:]) if n >= 2 else 0.0
+    slope14 = _ols(idx, logd) if n >= 2 else 0.0
     first_nz = 0
     while first_nz < n and d[first_nz] <= 0:
         first_nz += 1
     act_days = max(n - first_nz, 1)
     act = d[first_nz:]
     logact = logd[first_nz:]
-    slope_act = ols_slope(list(range(len(act))), logact) if len(act) >= 2 else 0.0
+    slope_act = _ols(list(range(len(act))), logact) if len(act) >= 2 else 0.0
     half = n // 2
     half_ratio = math.log((sum(d[half:]) + 1.0) / (sum(d[:half]) + 1.0))
     ah = len(act) // 2
@@ -125,7 +159,7 @@ def game_features(game):
     while i >= 1 and d[i] >= d[i - 1]:
         cg += 1
         i -= 1
-    prev3 = sum(d[-6:-3]) if n >= 6 else (sum(d[:-3]) if n > 3 else 0.0)
+    prev3 = sum(d[-6:-3]) if n >= 6 else sum(d[:-3]) if n > 3 else 0.0
     recent_growth = (sum(d[-3:]) - prev3) / max(prev3, 1.0)
     last7 = d[-7:]
     m7 = sum(last7) / len(last7) if last7 else 0.0
@@ -138,6 +172,8 @@ def game_features(game):
     log_runrate_act = math.log1p(act_rate)
     jump2 = (last - prev) / max(prev, 1.0)
     log_last2_jump = math.copysign(math.log1p(abs(jump2)), jump2)
+    # Spike-robust levels: a one-day spike inflates log_last / log_r3 (and
+    # the flat projection) but not the median of the last 3 / last 7 days.
     s3 = sorted(d[-3:])
     med3 = s3[len(s3) // 2] if s3 else 0.0
     min3 = s3[0] if s3 else 0.0
@@ -170,10 +206,11 @@ def game_features(game):
 
 
 def pct_ranks(vals):
-    """Mid-rank percentile in [0, 1]; higher value -> higher percentile."""
-    order = sorted(range(len(vals)), key=lambda i: vals[i])
-    pct = [0.0] * len(vals)
+    """Mid-rank percentile in [0, 1]; higher value -> higher percentile.
+    Ties share the average rank."""
     n = len(vals)
+    order = sorted(range(n), key=lambda i: vals[i])
+    pct = [0.0] * n
     i = 0
     while i < n:
         j = i
@@ -186,22 +223,54 @@ def pct_ranks(vals):
     return pct
 
 
-def logistic_prob(feat):
-    z = BIAS
-    for name, mu, sd, w in zip(FEATURES, MEANS, STDS, WEIGHTS):
-        z += w * (feat[name] - mu) / sd
-    z = max(min(z, 30.0), -30.0)
-    return 1.0 / (1.0 + math.exp(-z))
+def drift(snap):
+    """Platform drift: total daily visits, last day over first day."""
+    first = sum(float(g["daily_visits"][0]) for g in snap["games"]
+                if g["daily_visits"])
+    last = sum(float(g["daily_visits"][-1]) for g in snap["games"]
+               if g["daily_visits"])
+    return last / first if first > 0 else 1.0
 
 
-def worst_rank(feats, ages):
-    """Minimum oriented percentile across WORST_SIGNALS, percentiles
-    computed within age bands ([<=14], [15-30], [31-90], [>90] days)."""
-    n = len(feats)
+def week_kind(d):
+    if d < 1.08:
+        return "zero", 0.0
+    if d < 1.30:
+        return "quiet", 2.33
+    if d < 1.70:
+        return "normal", 5.33
+    return "viral", 15.0
+
+
+def rank_games(snap):
+    """Returns (ordered eligible ids, kind, E[T])."""
+    games = snap["games"]
+    elig = [g for g in games if g["visits"] < 25000]
+    kind, exp_t = week_kind(drift(snap))
+    if kind == "zero" or not elig:
+        return [], kind, exp_t
+    feats = [game_features(g) for g in elig]
+    ids = [g["id"] for g in elig]
+    # Logistic probabilities, rescaled so they sum to E[T] over eligible.
+    probs = []
+    for f in feats:
+        z = BIAS
+        for j, name in enumerate(FEATS):
+            z += WEIGHTS[j] * (f[name] - MEANS[j]) / STDS[j]
+        z = max(min(z, 30.0), -30.0)
+        probs.append(1.0 / (1.0 + math.exp(-z)))
+    s = sum(probs)
+    if s > 0:
+        probs = [min(p * exp_t / s, 0.99) for p in probs]
+    logi_pct = pct_ranks(probs)
+    # Worst-feature guard, age-fair: minimum percentile across the six
+    # robust signals, percentiles taken within each age band.
+    ages = [g.get("days_since_release", 1) for g in elig]
     bands = [[a <= 14 for a in ages], [14 < a <= 30 for a in ages],
              [30 < a <= 90 for a in ages], [a > 90 for a in ages]]
+    n = len(feats)
     worst = [1.0] * n
-    for sig in WORST_SIGNALS:
+    for sig in WORST:
         vals = [f[sig] for f in feats]
         pct = [0.0] * n
         for band in bands:
@@ -214,77 +283,60 @@ def worst_rank(feats, ages):
         for i in range(n):
             if pct[i] < worst[i]:
                 worst[i] = pct[i]
-    return worst
-
-
-def rank_snapshot(snapshot):
-    games = snapshot["games"]
-    first = sum(float(g["daily_visits"][0]) for g in games if g["daily_visits"])
-    last = sum(float(g["daily_visits"][-1]) for g in games if g["daily_visits"])
-    drift = last / first if first > 0 else 1.0
-    if drift < DRIFT_ZERO:
-        return []
-    if drift < 1.30:
-        kind = "quiet"
-    elif drift < 1.70:
-        kind = "normal"
-    else:
-        kind = "viral"
-    expected = EXPECTED[kind]
-    elig = [g for g in games if g["visits"] < 25000]
-    if not elig:
-        return []
-    feats = [game_features(g) for g in elig]
-    ids = [g["id"] for g in elig]
-    ages = [g.get("days_since_release", 1) for g in elig]
-    probs = [logistic_prob(f) for f in feats]
-    total = sum(probs)
-    if total > 0:
-        probs = [min(p * expected / total, 0.99) for p in probs]
-    worst = worst_rank(feats, ages)
-    prob_pct = pct_ranks(probs)
     if kind == "quiet":
         proj_pct = pct_ranks([f["log_proj_med"] for f in feats])
-        combined = [0.45 * a + 0.10 * b + 0.45 * c
-                    for a, b, c in zip(prob_pct, worst, proj_pct)]
+        comb = [0.45 * a + 0.10 * b + 0.45 * c
+                for a, b, c in zip(logi_pct, worst, proj_pct)]
     else:
-        combined = [0.85 * a + 0.15 * b
-                    for a, b in zip(prob_pct, worst)]
-    order = sorted(range(len(ids)), key=lambda i: (-combined[i], ids[i]))
-    ordered_ids = [ids[i] for i in order]
-    ordered_probs = [probs[i] for i in order]
-    weights = [1.0 / math.log2(i + 2) for i in range(10)]
-    denom_base = min(round(expected), 10)
-    best_k, best_score = 0, 0.0
+        comb = [0.85 * a + 0.15 * b for a, b in zip(logi_pct, worst)]
+    order = sorted(range(n), key=lambda i: (-comb[i], ids[i]))
+    return [ids[i] for i in order], kind, exp_t
+
+
+def choose(order, exp_t):
+    """Expected-score truncation over k = 0..10. The probabilities are
+    rank-decay pseudo-probabilities (0.8^i, scaled to sum E[T]), not the
+    logistic's own probabilities -- the logistic is miscalibrated, and a
+    high-probability decoy at rank 3 used to push the cutoff to k = 3
+    where k = 2 scores higher."""
+    if not order or exp_t <= 0:
+        return []
+    raw = [DECAY ** i for i in range(10)]
+    tot = sum(raw)
+    probs = [min(exp_t * r / tot, 0.99) for r in raw]
+    w = [1.0 / math.log2(i + 2) for i in range(10)]
+    denom_base = min(round(exp_t), 10)
+    best_k, best_s = 0, 0.0
     for k in range(1, 11):
-        gain = sum(ordered_probs[i] * weights[i]
-                   for i in range(min(k, len(order))))
+        gain = sum(probs[i] * w[i] for i in range(min(k, len(order))))
         den = max(k, denom_base)
-        score = gain / den if den else 0.0
-        if score > best_score + 1e-12:
-            best_score, best_k = score, k
-    return ordered_ids[:best_k]
+        s = gain / den if den else 0.0
+        if s > best_s + 1e-12:
+            best_s, best_k = s, k
+    return order[:best_k]
 
 
 def main(argv):
-    in_path = argv[1] if len(argv) > 1 else "/input"
-    out_path = argv[2] if len(argv) > 2 else "/output"
-    if os.path.isfile(in_path):
-        jobs = [(in_path, out_path)]
+    # Invocation: `main.py <input> <output>`; with one argument the output
+    # goes to /output/<id>.out; with none, the single case in /input is
+    # used (the grader mounts one case per run).
+    if len(argv) >= 3:
+        in_path, out_path = argv[1], argv[2]
+    elif len(argv) == 2:
+        in_path = argv[1]
+        cid = os.path.splitext(os.path.basename(in_path))[0]
+        out_path = os.path.join("/output", cid + ".out")
     else:
-        names = sorted(f for f in os.listdir(in_path) if f.endswith(".in"))
-        jobs = [(os.path.join(in_path, name),
-                 os.path.join(out_path, name[:-3] + ".out"))
-                for name in names]
-    for src, dst in jobs:
-        with open(src, "r", encoding="utf-8") as fh:
-            snapshot = json.load(fh)
-        answer = rank_snapshot(snapshot)
-        parent = os.path.dirname(dst)
-        if parent:
-            os.makedirs(parent, exist_ok=True)
-        with open(dst, "w", encoding="utf-8") as fh:
-            fh.write(json.dumps({"ranked": answer}) + "\n")
+        ins = sorted(f for f in os.listdir("/input") if f.endswith(".in"))
+        in_path = os.path.join("/input", ins[0])
+        cid = os.path.splitext(ins[0])[0]
+        out_path = os.path.join("/output", cid + ".out")
+    with open(in_path, "r", encoding="utf-8") as fh:
+        snap = json.load(fh)
+    order, kind, exp_t = rank_games(snap)
+    picks = [] if kind == "zero" else choose(order, exp_t)
+    with open(out_path, "w", encoding="utf-8") as fh:
+        fh.write(json.dumps({"ranked": picks}) + "\n")
     return 0
 
 
